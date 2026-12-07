@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#101827"><link rel="manifest" href="manifest.webmanifest">
+<title>Solana Research Simulator</title>
+<style>
+:root{color-scheme:dark;--bg:#0b1220;--panel:#121d30;--line:#26364e;--muted:#9aabc2;--text:#edf4ff;--green:#45d49a;--red:#ff737d;--yellow:#f4c66a;--blue:#80b8ff}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px system-ui,-apple-system,Segoe UI,sans-serif}
+header{padding:18px 16px 12px;background:#101827;border-bottom:1px solid var(--line);position:sticky;top:0;z-index:3}
+h1{font-size:20px;margin:0 0 5px}.sub{color:var(--muted);font-size:12px}
+main{padding:14px;max-width:1100px;margin:auto}.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}
+.stat,.panel{background:var(--panel);border:1px solid var(--line);border-radius:13px;padding:12px}
+.stat b{display:block;font-size:21px;margin-top:4px}.stat span,.muted{color:var(--muted);font-size:11px}
+.controls{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0}
+button,select,input{background:#1b2b43;color:var(--text);border:1px solid #38506f;border-radius:9px;padding:10px;font:inherit}
+button{cursor:pointer}button.primary{background:#245c51;border-color:#347e6e}
+button:disabled{opacity:.5}
+.notice{border-left:3px solid var(--yellow);padding:9px 11px;background:#211f1a;color:#eadbb8;border-radius:7px;font-size:12px;margin:12px 0}
+h2{font-size:15px;margin:16px 0 8px}
+.tablewrap{overflow:auto;border:1px solid var(--line);border-radius:12px}
+table{width:100%;border-collapse:collapse;min-width:680px;background:var(--panel)}
+th,td{text-align:left;padding:10px 9px;border-bottom:1px solid var(--line);font-size:12px;white-space:nowrap}
+th{color:var(--muted);font-weight:600;background:#17243a;position:sticky;top:0}
+.pos{color:var(--green)}.neg{color:var(--red)}.warn{color:var(--yellow)}
+.token{font-weight:700}.small{font-size:10px;color:var(--muted);max-width:190px;overflow:hidden;text-overflow:ellipsis}
+#log{max-height:150px;overflow:auto;font:11px ui-monospace,monospace;color:var(--muted);line-height:1.6}
+footer{color:var(--muted);font-size:11px;padding:20px 2px}
+@media(min-width:700px){.grid{grid-template-columns:repeat(4,minmax(0,1fr))}}
+</style></head>
+<body>
+<header><h1>Solana Research Simulator</h1><div class="sub">Market-data discovery · Monte Carlo scenarios · paper research only</div></header>
+<main>
+<div class="notice"><b>Simulation only.</b> This app does not buy, sell, connect wallets, or recommend investing. Simulated outcomes are not forecasts. Crypto data can be incomplete, delayed, manipulated, or unavailable.</div>
+<div class="grid">
+ <div class="stat"><span>Pairs discovered</span><b id="pairs">0</b></div>
+ <div class="stat"><span>Pairs simulated</span><b id="done">0</b></div>
+ <div class="stat"><span>Scenario runs</span><b id="runs">0</b></div>
+ <div class="stat"><span>Last data refresh</span><b id="fresh" style="font-size:14px">Waiting</b></div>
+</div>
+<div class="controls">
+ <button class="primary" id="start">Start scanning</button><button id="stop" disabled>Pause</button>
+ <label class="muted">Scenarios per pair<br><select id="scenarioCount"><option>1000</option><option selected>2000</option><option>5000</option></select></label>
+ <label class="muted">Ranking horizon<br><select id="horizon"><option value="1">1 hour</option><option value="6" selected>6 hours</option><option value="24">24 hours</option></select></label>
+</div>
+<div class="muted" id="status">Press Start scanning. Discovery uses publicly accessible DexScreener endpoints; the source does not expose every token on Solana.</div>
+<h2>Highest simulated research scores</h2>
+<div class="tablewrap"><table><thead><tr><th>#</th><th>Token / pair</th><th>Score</th><th>Median scenario</th><th>Positive scenarios</th><th>10th percentile</th><th>Liquidity</th><th>Data</th></tr></thead><tbody id="results"><tr><td colspan="8" class="muted">No simulations yet.</td></tr></tbody></table></div>
+<h2>Discovery & error log</h2><div class="panel" id="log">Ready.</div>
+<footer>Refresh cadence: discovery attempts every 5 seconds, subject to source throttling. Simulations use a simplified stochastic model based on available pair statistics; they do not model rug pulls, sudden liquidity removal, slippage, MEV, or all market regimes. The displayed score is a sorting aid, not a buy signal.</footer>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+const state={running:false, pairs:new Map(), rows:new Map(), timer:null, busy:false, totalRuns:0, lastRefresh:0};
+const log=(s)=>{const el=$('log');el.innerHTML=(new Date().toLocaleTimeString()+' · '+String(s).replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c])))+'<br>'+el.innerHTML;};
+const fmt=(n)=>!Number.isFinite(n)?'—':n>=1e9?'$'+(n/1e9).toFixed(2)+'B':n>=1e6?'$'+(n/1e6).toFixed(2)+'M':n>=1e3?'$'+(n/1e3).toFixed(1)+'K':'$'+n.toFixed(0);
+const clamp=(x,a,b)=>Math.max(a,Math.min(b,x));
+function pairKey(p){return p.pairAddress||p.baseToken?.address||''}
+function isSolPair(p){return p.chainId==='solana'&&p.baseToken?.address&&p.priceUsd&&Number(p.priceUsd)>0}
+async function getJson(url){
+ const r=await fetch(url,{headers:{accept:'application/json'}});
+ if(!r.ok)throw new Error('HTTP '+r.status+' from data source');
+ return r.json();
+}
+async function discover(){
+ const endpoints=[
+  'https://api.dexscreener.com/token-profiles/latest/v1',
+  'https://api.dexscreener.com/token-boosts/latest/v1',
+  'https://api.dexscreener.com/token-boosts/top/v1',
+  'https://api.dexscreener.com/latest/dex/search/?q=solana'
+ ];
+ let addresses=new Set(), found=[];
+ for(const url of endpoints){
+  try{
+   const data=await getJson(url);
+   const items=Array.isArray(data)?data:(data.pairs||[]);
+   for(const x of items){if(x.chainId==='solana'&&x.tokenAddress)addresses.add(x.tokenAddress);if(isSolPair(x))found.push(x);}
+  }catch(e){log('Discovery source unavailable: '+e.message);}
+ }
+ const addrs=[...addresses];
+ for(let i=0;i<addrs.length;i+=30){
+  const batch=addrs.slice(i,i+30);
+  try{
+   const data=await getJson('https://api.dexscreener.com/tokens/v1/solana/'+batch.join(','));
+   if(Array.isArray(data))found.push(...data.filter(isSolPair));
+  }catch(e){log('Token batch failed ('+batch.length+'): '+e.message);}
+ }
+ for(const p of found.filter(isSolPair)){
+  const k=pairKey(p);if(k)state.pairs.set(k,p);
+ }
+ $('pairs').textContent=state.pairs.size.toLocaleString();
+ return found.length;
+}
+// Deterministic per-cycle random stream so every row is reproducible for the same input snapshot.
+function rng(seed){let x=seed>>>0;return()=>{x+=0x6D2B79F5;let t=x;t=Math.imul(t^(t>>>15),t|1);t^=t+Math.imul(t^(t>>>7),t|61);return((t^(t>>>14))>>>0)/4294967296;}}
+function hash(s){let h=2166136261;for(let i=0;i<s.length;i++){h^=s.charCodeAt(i);h=Math.imul(h,16777619);}return h>>>0;}
+function simulate(p,n,hours){
+ const pc=p.priceChange||{}, tx=p.txns||{}, h1=Number(pc.h1||0)/100;
+ const vol=Number(p.volume?.h1||0), liq=Number(p.liquidity?.usd||0);
+ const buys=Number(tx.h1?.buys||0), sells=Number(tx.h1?.sells||0), trades=buys+sells;
+ const observed=clamp(h1,-.8,.8);
+ const activity=clamp(Math.log10(1+vol/Math.max(liq,1))*.012,.004,.16);
+ const flow=trades?clamp((buys-sells)/trades*.025,-.025,.025):0;
+ const drift=clamp(observed*.12+flow,-.035,.035)*hours;
+ const sigma=clamp(activity*Math.sqrt(hours),.008,.35);
+ const rand=rng(hash(pairKey(p)+':'+Math.round(Number(p.priceUsd)*1e8)+':'+n+':'+hours));
+ const outcomes=new Array(n);
+ for(let i=0;i<n;i++){
+  let u=Math.max(rand(),1e-9),v=rand();
+  let z=Math.sqrt(-2*Math.log(u))*Math.cos(2*Math.PI*v);
+  outcomes[i]=Math.exp(drift-.5*sigma*sigma+sigma*z)-1;
+ }
+ outcomes.sort((a,b)=>a-b);
+ const at=q=>outcomes[Math.floor((n-1)*q)];
+ const median=at(.5),p10=at(.1),p90=at(.9),positive=outcomes.filter(x=>x>0).length/n;
+ const risk=clamp(liq/50000,0,1)*.25+clamp(trades/100,0,1)*.2+positive*.25+clamp(1-Math.abs(p10),0,1)*.3;
+ const score=100*(.35*clamp((median+.15)/.3,0,1)+.25*positive+.2*risk+.2*clamp(Math.log10(1+liq)/6,0,1));
+ return {median,p10,p90,positive,score,liq,vol,trades,n,ts:Date.now()};
+}
+function runAll(){
+ const n=Number($('scenarioCount').value),hours=Number($('horizon').value);
+ let total=0, failed=0;
+ for(const [k,p] of state.pairs){
+  try{const r=simulate(p,n,hours);state.rows.set(k,{p,...r});total+=n;}
+  catch(e){failed++;log('Simulation failed for '+(p.baseToken?.symbol||k)+': '+e.message);}
+ }
+ state.totalRuns+=total;
+ $('done').textContent=state.rows.size.toLocaleString();
+ $('runs').textContent=state.totalRuns.toLocaleString();
+ render();
+ $('status').textContent=`Completed ${state.rows.size.toLocaleString()} pairs × ${n.toLocaleString()} scenarios. ${failed} simulation errors.`;
+}
+function render(){
+ const rows=[...state.rows.values()].sort((a,b)=>b.score-a.score).slice(0,100);
+ $('results').innerHTML=rows.length?rows.map((r,i)=>{
+  const p=r.p, sym=(p.baseToken?.symbol||'Unknown').replace(/[&<>]/g,'');
+  const name=(p.baseToken?.name||'').replace(/[&<>]/g,'');
+  const addr=p.baseToken?.address||'';
+  const pc=r.median>=0?'pos':'neg';
+  const link='https://dexscreener.com/solana/'+encodeURIComponent(p.pairAddress||'');
+  return `<tr><td>${i+1}</td><td><div class="token">${sym}</div><div class="small">${name} · ${addr.slice(0,6)}…${addr.slice(-4)}</div><div class="small"><a href="${link}" target="_blank" rel="noopener" style="color:#80b8ff">Open pair ↗</a></div></td><td>${r.score.toFixed(1)}</td><td class="${pc}">${(r.median*100).toFixed(2)}%</td><td>${(r.positive*100).toFixed(1)}%</td><td class="${r.p10<-.1?'neg':''}">${(r.p10*100).toFixed(2)}%</td><td>${fmt(r.liq)}</td><td>${new Date(r.ts).toLocaleTimeString()}</td></tr>`;
+ }).join(''):'<tr><td colspan="8">No successful simulations yet.</td></tr>';
+}
+async function cycle(){
+ if(!state.running||state.busy)return;
+ state.busy=true;
+ try{
+  const count=await discover();
+  state.lastRefresh=Date.now();$('fresh').textContent=new Date().toLocaleTimeString();
+  log(`Discovery cycle: ${count} pair records returned; ${state.pairs.size} unique pairs retained.`);
+  runAll();
+ }catch(e){log('Cycle error: '+e.message);$('status').textContent='Cycle error; retrying next interval.';}
+ finally{state.busy=false;}
+}
+function start(){if(state.running)return;state.running=true;$('start').disabled=true;$('stop').disabled=false;cycle();state.timer=setInterval(cycle,5000);log('Scanner started.');}
+function stop(){state.running=false;clearInterval(state.timer);$('start').disabled=false;$('stop').disabled=true;$('status').textContent='Paused. Existing results are retained.';log('Scanner paused.');}
+$('start').addEventListener('click',start);$('stop').addEventListener('click',stop);
+if('serviceWorker'in navigator)window.addEventListener('load',()=>navigator.serviceWorker.register('./sw.js').catch(e=>log('Offline install helper unavailable: '+e.message)));
+</script></body></html>
